@@ -1241,11 +1241,11 @@ impl<'db> IntersectionBuilder<'db> {
     }
 
     pub(crate) fn build(self) -> Type<'db> {
-        self.distribute_indexed_protocol_negatives()
-            .build_without_indexed_protocol_distribution()
+        self.simplify_indexed_protocol_negatives()
+            .build_without_indexed_protocol_simplification()
     }
 
-    fn build_without_indexed_protocol_distribution(self) -> Type<'db> {
+    fn build_without_indexed_protocol_simplification(self) -> Type<'db> {
         UnionType::from_elements(
             self.db,
             self.intersections

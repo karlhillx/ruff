@@ -1,8 +1,8 @@
 use super::{InnerIntersectionBuilder, IntersectionBuilder};
+use crate::Db;
 use crate::types::Type;
 use crate::types::tuple::{TupleSpec, TupleSpecBuilder, TupleType};
 use crate::types::visitor::any_over_type;
-use crate::{Db, FxOrderMap, FxOrderSet};
 use rustc_hash::FxHashSet;
 
 /// Return whether tuple or protocol elements can be refined set-theoretically.
@@ -14,11 +14,11 @@ fn all_elements_are_static(db: &dyn Db, elements: &[Type<'_>]) -> bool {
         .all(|element| !any_over_type(db, *element, true, |ty| ty.is_dynamic()))
 }
 
-/// Build an intersection used while planning indexed-protocol complements.
+/// Build an intersection used while simplifying indexed-protocol complements.
 ///
-/// Planning can simplify ordinary intersections, but must leave nested indexed-protocol
-/// complements symbolic so that tuple materialization remains owned by the outer plan.
-fn build_indexed_protocol_planning_intersection<'db>(
+/// This can simplify ordinary intersections, but must leave nested indexed-protocol complements
+/// symbolic so that the outer fixed-point pass remains in control.
+fn build_indexed_protocol_simplification_intersection<'db>(
     db: &'db dyn Db,
     positives: impl IntoIterator<Item = Type<'db>>,
     negatives: impl IntoIterator<Item = Type<'db>>,
@@ -27,42 +27,21 @@ fn build_indexed_protocol_planning_intersection<'db>(
     for negative in negatives {
         builder = builder.add_negative(negative);
     }
-    builder.build_without_indexed_protocol_distribution()
+    builder.build_without_indexed_protocol_simplification()
 }
-
-/// Limit the total number of intersection alternatives produced by tuple protocol complements.
-const MAX_INDEXED_PROTOCOL_COMPLEMENT_ALTERNATIVES: usize = 128;
 
 #[derive(Debug, Eq, PartialEq)]
-enum TupleProtocolComplementPlan<'db> {
+enum TupleProtocolComplement<'db> {
     NotApplicable,
-    ExceedsLimit,
-    Unchanged,
+    Redundant,
     Eliminated,
-    Alternatives(Vec<(usize, Type<'db>)>),
-}
-
-enum InnerIndexedProtocolComplementPlan<'db> {
-    Unchanged,
-    Eliminated,
-    Alternatives {
-        tuple_changes: Vec<Vec<(usize, usize, Type<'db>)>>,
-    },
+    Refined(Vec<Type<'db>>),
+    Ambiguous,
 }
 
 struct IndexedProtocolConstraint<'db> {
     protocol: Type<'db>,
     elements: Box<[Type<'db>]>,
-}
-
-struct TupleReplacementPlan<'db> {
-    positive_index: usize,
-    elements: Vec<Type<'db>>,
-}
-
-struct InnerIndexedProtocolComplementsPlan<'db> {
-    handled_protocols: FxOrderSet<Type<'db>>,
-    alternatives: Vec<Vec<TupleReplacementPlan<'db>>>,
 }
 
 /// Refine a tuple specialization using finite indexed constraints from a protocol.
@@ -116,38 +95,34 @@ pub(super) fn refine_tuple_protocol_intersection<'db>(
     refine_tuple_with_indexed_protocol(db, tuple, &indexed)
 }
 
-/// Plan subtraction of finite indexed constraints from a fixed-length tuple type.
-///
-/// The plan records only the tuple positions that differ in each alternative. This lets callers
-/// count alternatives without constructing complete tuple types.
-fn plan_indexed_protocol_complement<'db>(
+/// Simplify subtraction of finite indexed constraints from a fixed-length tuple type.
+fn tuple_protocol_complement<'db>(
     db: &'db dyn Db,
     ty: Type<'db>,
     protocol_elements: &[Type<'db>],
-    max_alternatives: usize,
-) -> TupleProtocolComplementPlan<'db> {
+) -> TupleProtocolComplement<'db> {
     if !all_elements_are_static(db, protocol_elements) {
-        return TupleProtocolComplementPlan::NotApplicable;
+        return TupleProtocolComplement::NotApplicable;
     }
 
     let Type::NominalInstance(instance) = ty else {
-        return TupleProtocolComplementPlan::NotApplicable;
+        return TupleProtocolComplement::NotApplicable;
     };
     let Some(tuple) = instance.own_tuple_spec(db) else {
-        return TupleProtocolComplementPlan::NotApplicable;
+        return TupleProtocolComplement::NotApplicable;
     };
     let TupleSpec::Fixed(tuple) = tuple.as_ref() else {
-        return TupleProtocolComplementPlan::NotApplicable;
+        return TupleProtocolComplement::NotApplicable;
     };
     if !all_elements_are_static(db, tuple.all_elements()) {
-        return TupleProtocolComplementPlan::NotApplicable;
+        return TupleProtocolComplement::NotApplicable;
     }
 
     if tuple.len() != protocol_elements.len() {
-        return TupleProtocolComplementPlan::Unchanged;
+        return TupleProtocolComplement::Redundant;
     }
 
-    let mut remaining_elements = Vec::new();
+    let mut refinement = None;
     for (index, (element, protocol_element)) in tuple
         .all_elements()
         .iter()
@@ -155,56 +130,45 @@ fn plan_indexed_protocol_complement<'db>(
         .enumerate()
     {
         if element.is_disjoint_from(db, *protocol_element) {
-            return TupleProtocolComplementPlan::Unchanged;
+            return TupleProtocolComplement::Redundant;
         }
         if element.is_subtype_of(db, *protocol_element) {
             continue;
         }
 
         let remaining_element =
-            build_indexed_protocol_planning_intersection(db, [*element], [*protocol_element]);
+            build_indexed_protocol_simplification_intersection(db, [*element], [*protocol_element]);
         if remaining_element.is_never() {
             continue;
         }
-        if remaining_elements.len() == max_alternatives {
-            return TupleProtocolComplementPlan::ExceedsLimit;
+        if refinement.is_some() {
+            return TupleProtocolComplement::Ambiguous;
         }
-        remaining_elements.push((index, remaining_element));
+        refinement = Some((index, remaining_element));
     }
 
-    if remaining_elements.is_empty() {
-        TupleProtocolComplementPlan::Eliminated
-    } else {
-        TupleProtocolComplementPlan::Alternatives(remaining_elements)
-    }
+    let Some((index, remaining_element)) = refinement else {
+        return TupleProtocolComplement::Eliminated;
+    };
+    let mut elements = tuple.all_elements().to_vec();
+    elements[index] = remaining_element;
+    TupleProtocolComplement::Refined(elements)
 }
 
 impl<'db> IntersectionBuilder<'db> {
-    pub(super) fn distribute_indexed_protocol_negatives(self) -> Self {
+    pub(super) fn simplify_indexed_protocol_negatives(mut self) -> Self {
         let protocols = self.indexed_protocol_constraints();
         if protocols.is_empty() {
             return self;
         }
-        let Ok(branch_plans) = self.plan_indexed_protocol_complements(&protocols) else {
-            return self;
-        };
 
         let db = self.db;
-        Self {
-            db,
-            intersections: self
-                .intersections
-                .into_iter()
-                .zip(branch_plans)
-                .flat_map(|(inner, branch_plan)| {
-                    if let Some(branch_plan) = branch_plan {
-                        inner.materialize_indexed_protocol_complements(db, branch_plan)
-                    } else {
-                        vec![inner]
-                    }
-                })
-                .collect(),
-        }
+        self.intersections = self
+            .intersections
+            .into_iter()
+            .filter_map(|inner| inner.simplify_indexed_protocol_negatives(db, &protocols))
+            .collect();
+        self
     }
 
     fn indexed_protocol_constraints(&self) -> Vec<IndexedProtocolConstraint<'db>> {
@@ -234,260 +198,102 @@ impl<'db> IntersectionBuilder<'db> {
             });
         }
 
-        // Synthesized protocols are interned in source order. Sort by their displayed indexed
-        // constraints so materialization order does not depend on negative insertion order.
-        constraints.sort_by_cached_key(|constraint| {
-            constraint
-                .elements
-                .iter()
-                .map(|element| element.display(self.db).to_string())
-                .collect::<Box<[_]>>()
-        });
         constraints
-    }
-
-    fn plan_indexed_protocol_complements(
-        &self,
-        protocols: &[IndexedProtocolConstraint<'db>],
-    ) -> Result<Vec<Option<InnerIndexedProtocolComplementsPlan<'db>>>, ()> {
-        let mut total_alternatives = 0usize;
-        let mut total_materializations = 0usize;
-        let mut branches = Vec::with_capacity(self.intersections.len());
-        for inner in &self.intersections {
-            if inner.positive.contains(&Type::Never) {
-                branches.push(None);
-                continue;
-            }
-            let plan = inner.plan_indexed_protocol_complements(
-                self.db,
-                protocols,
-                MAX_INDEXED_PROTOCOL_COMPLEMENT_ALTERNATIVES,
-            )?;
-            total_alternatives = total_alternatives
-                .saturating_add(plan.as_ref().map_or(1, |plan| plan.alternatives.len()));
-            total_materializations =
-                total_materializations.saturating_add(plan.as_ref().map_or(0, |plan| {
-                    plan.alternatives.iter().map(Vec::len).sum::<usize>()
-                }));
-            if total_alternatives > MAX_INDEXED_PROTOCOL_COMPLEMENT_ALTERNATIVES
-                || total_materializations > MAX_INDEXED_PROTOCOL_COMPLEMENT_ALTERNATIVES
-            {
-                return Err(());
-            }
-            branches.push(plan);
-        }
-        Ok(branches)
     }
 }
 
 impl<'db> InnerIntersectionBuilder<'db> {
-    fn plan_indexed_protocol_complement(
+    fn static_tuple_intersection(
         &self,
         db: &'db dyn Db,
-        protocol_elements: &[Type<'db>],
-        max_alternatives: usize,
-    ) -> Result<Option<InnerIndexedProtocolComplementPlan<'db>>, ()> {
-        let mut unchanged = false;
-        let mut exceeded_limit = false;
-        let mut best_alternative_count = usize::MAX;
-        let mut best_alternatives = Vec::new();
+    ) -> Result<Option<(Vec<usize>, Type<'db>)>, ()> {
+        let mut positive_indices = Vec::new();
+        let mut intersection: Option<TupleSpecBuilder<'db>> = None;
 
-        for (positive_index, existing_positive) in self.positive.iter().enumerate() {
-            match plan_indexed_protocol_complement(
-                db,
-                *existing_positive,
-                protocol_elements,
-                max_alternatives,
-            ) {
-                TupleProtocolComplementPlan::NotApplicable => continue,
-                TupleProtocolComplementPlan::ExceedsLimit => exceeded_limit = true,
-                TupleProtocolComplementPlan::Unchanged => unchanged = true,
-                TupleProtocolComplementPlan::Eliminated => {
-                    return Ok(Some(InnerIndexedProtocolComplementPlan::Eliminated));
-                }
-                TupleProtocolComplementPlan::Alternatives(tuple_changes) => {
-                    match tuple_changes.len().cmp(&best_alternative_count) {
-                        std::cmp::Ordering::Less => {
-                            best_alternative_count = tuple_changes.len();
-                            best_alternatives.clear();
-                            best_alternatives.push((positive_index, tuple_changes));
-                        }
-                        std::cmp::Ordering::Equal => {
-                            best_alternatives.push((positive_index, tuple_changes));
-                        }
-                        std::cmp::Ordering::Greater => {}
-                    }
-                }
-            }
-        }
-
-        if unchanged {
-            return Ok(Some(InnerIndexedProtocolComplementPlan::Unchanged));
-        }
-        if !best_alternatives.is_empty() {
-            let mut combined = vec![Vec::new()];
-            for (positive_index, tuple_changes) in best_alternatives {
-                if combined.len().saturating_mul(tuple_changes.len()) > max_alternatives {
-                    return Err(());
-                }
-                combined = combined
-                    .into_iter()
-                    .flat_map(|alternative| {
-                        tuple_changes.iter().map(move |(element_index, remaining)| {
-                            let mut expanded = alternative.clone();
-                            expanded.push((positive_index, *element_index, *remaining));
-                            expanded
-                        })
-                    })
-                    .collect();
-            }
-            return Ok(Some(InnerIndexedProtocolComplementPlan::Alternatives {
-                tuple_changes: combined,
-            }));
-        }
-        if exceeded_limit {
-            return Err(());
-        }
-        Ok(None)
-    }
-
-    /// Plan all finite indexed protocol complements against the original positive tuple types.
-    ///
-    /// Combining the sparse alternatives before materialization makes the result independent of
-    /// the order in which negative protocols were added.
-    fn plan_indexed_protocol_complements(
-        &self,
-        db: &'db dyn Db,
-        protocols: &[IndexedProtocolConstraint<'db>],
-        max_alternatives: usize,
-    ) -> Result<Option<InnerIndexedProtocolComplementsPlan<'db>>, ()> {
-        let mut handled_protocols = FxOrderSet::default();
-        let mut plans = Vec::new();
-
-        for constraint in protocols {
-            if !self.negative.contains(&constraint.protocol) {
-                continue;
-            }
-            let Some(plan) =
-                self.plan_indexed_protocol_complement(db, &constraint.elements, max_alternatives)?
-            else {
+        for (positive_index, positive) in self.positive.iter().enumerate() {
+            let Type::NominalInstance(instance) = positive else {
                 continue;
             };
-            handled_protocols.insert(constraint.protocol);
-
-            match plan {
-                InnerIndexedProtocolComplementPlan::Eliminated => {
-                    return Ok(Some(InnerIndexedProtocolComplementsPlan {
-                        handled_protocols,
-                        alternatives: Vec::new(),
-                    }));
-                }
-                InnerIndexedProtocolComplementPlan::Unchanged => {}
-                InnerIndexedProtocolComplementPlan::Alternatives { tuple_changes } => {
-                    plans.push(tuple_changes);
-                }
+            let Some(tuple) = instance.own_tuple_spec(db) else {
+                continue;
+            };
+            if !all_elements_are_static(db, tuple.all_elements()) {
+                continue;
             }
-        }
 
-        if handled_protocols.is_empty() {
-            return Ok(None);
-        }
-
-        let mut alternatives = vec![Vec::new()];
-        for tuple_changes in plans {
-            if alternatives.len().saturating_mul(tuple_changes.len()) > max_alternatives {
-                return Err(());
-            }
-            alternatives = alternatives
-                .into_iter()
-                .flat_map(|alternative| {
-                    tuple_changes.iter().map(move |tuple_changes| {
-                        let mut expanded = alternative.clone();
-                        expanded.extend(tuple_changes.iter().copied());
-                        expanded
-                    })
-                })
-                .collect();
-        }
-
-        let alternatives = alternatives
-            .into_iter()
-            .filter_map(|changes| self.plan_tuple_replacements(db, changes))
-            .collect();
-        Ok(Some(InnerIndexedProtocolComplementsPlan {
-            handled_protocols,
-            alternatives,
-        }))
-    }
-
-    fn plan_tuple_replacements(
-        &self,
-        db: &'db dyn Db,
-        changes: Vec<(usize, usize, Type<'db>)>,
-    ) -> Option<Vec<TupleReplacementPlan<'db>>> {
-        let mut replacements = FxOrderMap::<usize, Vec<Type<'db>>>::default();
-        for (positive_index, element_index, remaining_element) in changes {
-            let elements = replacements.entry(positive_index).or_insert_with(|| {
-                let Type::NominalInstance(instance) = self.positive[positive_index] else {
-                    return Vec::new();
-                };
-                instance
-                    .own_tuple_spec(db)
-                    .map_or_else(Vec::new, |tuple| tuple.all_elements().to_vec())
+            positive_indices.push(positive_index);
+            intersection = Some(match intersection {
+                Some(intersection) => intersection.intersect(db, tuple.as_ref()).ok_or(())?,
+                None => TupleSpecBuilder::from(tuple.as_ref()),
             });
-            let element = *elements.get(element_index)?;
-            let refined =
-                build_indexed_protocol_planning_intersection(db, [element, remaining_element], []);
-            if refined.is_never() {
-                return None;
-            }
-            elements[element_index] = refined;
         }
 
-        let mut replacements = replacements
-            .into_iter()
-            .map(|(positive_index, elements)| TupleReplacementPlan {
-                positive_index,
-                elements,
-            })
-            .collect::<Vec<_>>();
-        replacements.sort_unstable_by_key(|replacement| replacement.positive_index);
-        Some(replacements)
+        let Some(intersection) = intersection else {
+            return Ok(None);
+        };
+        let intersection = intersection.build();
+        if let TupleSpec::Fixed(tuple) = &intersection
+            && tuple.all_elements().iter().any(Type::is_never)
+        {
+            return Err(());
+        }
+        Ok(Some((
+            positive_indices,
+            Type::tuple(TupleType::new(db, &intersection)),
+        )))
     }
 
-    fn materialize_indexed_protocol_complements(
-        self,
+    fn simplify_indexed_protocol_negatives(
+        mut self,
         db: &'db dyn Db,
-        plan: InnerIndexedProtocolComplementsPlan<'db>,
-    ) -> Vec<Self> {
-        let mut alternatives = Vec::with_capacity(plan.alternatives.len());
-        for replacements in plan.alternatives {
-            let mut alternative = self.clone();
-            for protocol in &plan.handled_protocols {
-                alternative.negative.swap_remove(protocol);
+        protocols: &[IndexedProtocolConstraint<'db>],
+    ) -> Option<Self> {
+        // A negative exact-sequence protocol is a clause over tuple positions. Propagate clauses
+        // with one unresolved position until reaching a fixed point; clauses with multiple
+        // unresolved positions remain symbolic instead of being expanded into a union.
+        loop {
+            let mut changed = false;
+
+            for constraint in protocols {
+                if !self.negative.contains(&constraint.protocol) {
+                    continue;
+                }
+
+                let (positive_indices, tuple) = match self.static_tuple_intersection(db) {
+                    Ok(Some(intersection)) => intersection,
+                    Ok(None) => continue,
+                    Err(()) => return None,
+                };
+                match tuple_protocol_complement(db, tuple, &constraint.elements) {
+                    TupleProtocolComplement::NotApplicable | TupleProtocolComplement::Ambiguous => {
+                        continue;
+                    }
+                    TupleProtocolComplement::Redundant => {}
+                    TupleProtocolComplement::Eliminated => return None,
+                    TupleProtocolComplement::Refined(elements) => {
+                        for positive_index in positive_indices.into_iter().rev() {
+                            self.positive.swap_remove_index(positive_index);
+                        }
+                        self.add_positive(db, Type::heterogeneous_tuple(db, elements));
+                        if self.positive.contains(&Type::Never) {
+                            return None;
+                        }
+                    }
+                }
+                self.negative.swap_remove(&constraint.protocol);
+                changed = true;
             }
-            for replacement in replacements.iter().rev() {
-                alternative
-                    .positive
-                    .swap_remove_index(replacement.positive_index);
-            }
-            for replacement in replacements {
-                alternative.add_positive(db, Type::heterogeneous_tuple(db, replacement.elements));
-            }
-            if !alternative.positive.contains(&Type::Never) {
-                alternatives.push(alternative);
+
+            if !changed {
+                return Some(self);
             }
         }
-        alternatives
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        IntersectionBuilder, MAX_INDEXED_PROTOCOL_COMPLEMENT_ALTERNATIVES,
-        TupleProtocolComplementPlan, plan_indexed_protocol_complement,
-    };
+    use super::{IntersectionBuilder, TupleProtocolComplement, tuple_protocol_complement};
     use crate::db::tests::{TestDb, setup_db};
     use crate::types::match_pattern::exact_sequence_pattern_type;
     use crate::types::{KnownClass, Type, UnionType};
@@ -505,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn tuple_protocol_complement_plan_refines_each_element() {
+    fn tuple_protocol_complement_refines_single_remaining_element() {
         let db = setup_db();
         let int = KnownClass::Int.to_instance(&db);
         let str = KnownClass::Str.to_instance(&db);
@@ -513,28 +319,71 @@ mod tests {
         let tuple = Type::heterogeneous_tuple(&db, [element, element]);
 
         assert_eq!(
-            plan_indexed_protocol_complement(&db, tuple, &[int, str], usize::MAX),
-            TupleProtocolComplementPlan::Alternatives(vec![(0, str), (1, int)])
+            tuple_protocol_complement(&db, tuple, &[Type::object(), str]),
+            TupleProtocolComplement::Refined(vec![element, int])
         );
     }
 
     #[test]
-    fn tuple_protocol_complement_expansion_is_bounded() {
+    fn tuple_protocol_complement_with_multiple_remaining_elements_is_ambiguous() {
         let db = setup_db();
         let int = KnownClass::Int.to_instance(&db);
         let str = KnownClass::Str.to_instance(&db);
         let element = UnionType::from_two_elements(&db, int, str);
-        let length = MAX_INDEXED_PROTOCOL_COMPLEMENT_ALTERNATIVES + 1;
-        let tuple = Type::heterogeneous_tuple(&db, std::iter::repeat_n(element, length));
+        let tuple = Type::heterogeneous_tuple(&db, [element, element]);
+
         assert_eq!(
-            plan_indexed_protocol_complement(
-                &db,
-                tuple,
-                &vec![int; length],
-                MAX_INDEXED_PROTOCOL_COMPLEMENT_ALTERNATIVES,
-            ),
-            TupleProtocolComplementPlan::ExceedsLimit
+            tuple_protocol_complement(&db, tuple, &[int, str]),
+            TupleProtocolComplement::Ambiguous
         );
+    }
+
+    #[test]
+    fn tuple_protocol_complements_propagate_to_fixed_point() {
+        let db = setup_db();
+        let int = KnownClass::Int.to_instance(&db);
+        let str = KnownClass::Str.to_instance(&db);
+        let tuple = Type::heterogeneous_tuple(&db, [UnionType::from_two_elements(&db, int, str)]);
+        let int_protocol = exact_sequence_protocol(&db, &[int]);
+        let str_protocol = exact_sequence_protocol(&db, &[str]);
+
+        for [first, second] in [[int_protocol, str_protocol], [str_protocol, int_protocol]] {
+            let result = IntersectionBuilder::new(&db)
+                .add_positive(tuple)
+                .add_negative(first)
+                .add_negative(second)
+                .build();
+            assert!(result.is_never());
+        }
+    }
+
+    #[test]
+    fn ambiguous_tuple_protocol_complement_remains_symbolic() {
+        let db = setup_db();
+        let int = KnownClass::Int.to_instance(&db);
+        let str = KnownClass::Str.to_instance(&db);
+        let element = UnionType::from_two_elements(&db, int, str);
+        let tuple = Type::heterogeneous_tuple(&db, [element, element]);
+        let protocol = exact_sequence_protocol(&db, &[int, str]);
+
+        let result = IntersectionBuilder::new(&db)
+            .add_positive(tuple)
+            .add_negative(protocol)
+            .build();
+        let Type::Intersection(result) = result else {
+            panic!("Expected ambiguous tuple complement to remain symbolic");
+        };
+        assert!(result.negative(&db).contains(&protocol));
+    }
+
+    #[test]
+    fn large_ambiguous_tuple_protocol_complement_remains_symbolic() {
+        let db = setup_db();
+        let int = KnownClass::Int.to_instance(&db);
+        let str = KnownClass::Str.to_instance(&db);
+        let element = UnionType::from_two_elements(&db, int, str);
+        let length = 1_024;
+        let tuple = Type::heterogeneous_tuple(&db, std::iter::repeat_n(element, length));
         let protocol = exact_sequence_protocol(&db, &vec![int; length]);
 
         let result = IntersectionBuilder::new(&db)
@@ -542,408 +391,18 @@ mod tests {
             .add_negative(protocol)
             .build();
         let Type::Intersection(result) = result else {
-            panic!("Expected complement beyond the limit to remain symbolic");
+            panic!("Expected ambiguous tuple complement to remain symbolic");
         };
         assert!(result.negative(&db).contains(&protocol));
     }
 
     #[test]
-    fn tuple_protocol_complement_budget_is_shared_across_positive_union_arms() {
-        let db = setup_db();
-        let int = KnownClass::Int.to_instance(&db);
-        let str = KnownClass::Str.to_instance(&db);
-        let bytes = KnownClass::Bytes.to_instance(&db);
-        let length = MAX_INDEXED_PROTOCOL_COMPLEMENT_ALTERNATIVES / 2 + 1;
-        let tuple_with_str = Type::heterogeneous_tuple(
-            &db,
-            std::iter::repeat_n(UnionType::from_two_elements(&db, int, str), length),
-        );
-        let tuple_with_bytes = Type::heterogeneous_tuple(
-            &db,
-            std::iter::repeat_n(UnionType::from_two_elements(&db, int, bytes), length),
-        );
-        let tuples = UnionType::from_two_elements(&db, tuple_with_str, tuple_with_bytes);
-        let protocol = exact_sequence_protocol(&db, &vec![int; length]);
-
-        let negative_then_positive = IntersectionBuilder::new(&db)
-            .add_negative(protocol)
-            .add_positive(tuples)
-            .build();
-        let positive_then_negative = IntersectionBuilder::new(&db)
-            .add_positive(tuples)
-            .add_negative(protocol)
-            .build();
-
-        assert_eq!(negative_then_positive, positive_then_negative);
-    }
-
-    #[test]
-    fn tuple_protocol_complement_expansion_is_independent_of_union_order() {
-        let db = setup_db();
-        let int = KnownClass::Int.to_instance(&db);
-        let str = KnownClass::Str.to_instance(&db);
-        let bytes = KnownClass::Bytes.to_instance(&db);
-        let length = MAX_INDEXED_PROTOCOL_COMPLEMENT_ALTERNATIVES / 2 + 1;
-        let tuple_with_str = Type::heterogeneous_tuple(
-            &db,
-            std::iter::repeat_n(UnionType::from_two_elements(&db, int, str), length),
-        );
-        let tuple_with_bytes = Type::heterogeneous_tuple(
-            &db,
-            std::iter::repeat_n(UnionType::from_two_elements(&db, int, bytes), length),
-        );
-        let protocol = exact_sequence_protocol(&db, &vec![int; length]);
-
-        let forward = IntersectionBuilder::new(&db)
-            .add_positive(UnionType::from_two_elements(
-                &db,
-                tuple_with_str,
-                tuple_with_bytes,
-            ))
-            .add_negative(protocol)
-            .build();
-        let reverse = IntersectionBuilder::new(&db)
-            .add_positive(UnionType::from_two_elements(
-                &db,
-                tuple_with_bytes,
-                tuple_with_str,
-            ))
-            .add_negative(protocol)
-            .build();
-
-        for result in [forward, reverse] {
-            let Type::Union(result) = result else {
-                panic!("Expected the over-budget complement to remain a union");
-            };
-            assert_eq!(result.elements(&db).len(), 2);
-            assert!(result.elements(&db).iter().all(|element| {
-                let Type::Intersection(intersection) = element else {
-                    return false;
-                };
-                intersection.negative(&db).contains(&protocol)
-            }));
-        }
-    }
-
-    #[test]
-    fn tuple_protocol_complement_expansion_is_independent_of_negative_order() {
-        let db = setup_db();
-        let int = KnownClass::Int.to_instance(&db);
-        let str = KnownClass::Str.to_instance(&db);
-        let bytes = KnownClass::Bytes.to_instance(&db);
-        let length = MAX_INDEXED_PROTOCOL_COMPLEMENT_ALTERNATIVES / 2 + 1;
-        let element = UnionType::from_elements(&db, [int, str, bytes]);
-        let tuple = Type::heterogeneous_tuple(&db, std::iter::repeat_n(element, length));
-        let int_protocol = exact_sequence_protocol(&db, &vec![int; length]);
-        let str_protocol = exact_sequence_protocol(&db, &vec![str; length]);
-
-        let int_then_str = IntersectionBuilder::new(&db)
-            .add_positive(tuple)
-            .add_negative(int_protocol)
-            .add_negative(str_protocol)
-            .build();
-        let str_then_int = IntersectionBuilder::new(&db)
-            .add_positive(tuple)
-            .add_negative(str_protocol)
-            .add_negative(int_protocol)
-            .build();
-
-        for result in [int_then_str, str_then_int] {
-            let Type::Intersection(result) = result else {
-                panic!("Expected over-budget complements to remain symbolic");
-            };
-            assert!(result.negative(&db).contains(&int_protocol));
-            assert!(result.negative(&db).contains(&str_protocol));
-        }
-    }
-
-    #[test]
-    fn materialized_tuple_protocol_complements_are_independent_of_negative_order() {
-        let db = setup_db();
-        let int = KnownClass::Int.to_instance(&db);
-        let str = KnownClass::Str.to_instance(&db);
-        let bytes = KnownClass::Bytes.to_instance(&db);
-        let element = UnionType::from_elements(&db, [int, str, bytes]);
-        let tuple = Type::heterogeneous_tuple(&db, [element, element]);
-        let int_protocol = exact_sequence_protocol(&db, &[int, int]);
-        let str_protocol = exact_sequence_protocol(&db, &[str, str]);
-        let build = |first, second| {
-            IntersectionBuilder::new(&db)
-                .add_positive(tuple)
-                .add_negative(first)
-                .add_negative(second)
-                .build()
-        };
-
-        assert_eq!(
-            build(int_protocol, str_protocol),
-            build(str_protocol, int_protocol)
-        );
-    }
-
-    #[test]
-    fn asymmetric_tuple_protocol_complements_are_independent_of_negative_order() {
+    fn eliminating_tuple_protocol_precedes_ambiguous_constraints() {
         let db = setup_db();
         let int = KnownClass::Int.to_instance(&db);
         let str = KnownClass::Str.to_instance(&db);
         let element = UnionType::from_two_elements(&db, int, str);
-        let length = MAX_INDEXED_PROTOCOL_COMPLEMENT_ALTERNATIVES + 1;
-        let tuple = Type::heterogeneous_tuple(&db, std::iter::repeat_n(element, length));
-        let narrow_protocol = exact_sequence_protocol(
-            &db,
-            &std::iter::once(str)
-                .chain(std::iter::repeat_n(Type::object(), length - 1))
-                .collect::<Vec<_>>(),
-        );
-        let wide_protocol = exact_sequence_protocol(&db, &vec![int; length]);
-
-        let narrow_then_wide = IntersectionBuilder::new(&db)
-            .add_positive(tuple)
-            .add_negative(narrow_protocol)
-            .add_negative(wide_protocol)
-            .build();
-        let wide_then_narrow = IntersectionBuilder::new(&db)
-            .add_positive(tuple)
-            .add_negative(wide_protocol)
-            .add_negative(narrow_protocol)
-            .build();
-
-        for result in [narrow_then_wide, wide_then_narrow] {
-            let Type::Intersection(result) = result else {
-                panic!("Expected over-budget complements to remain symbolic");
-            };
-            assert!(result.negative(&db).contains(&narrow_protocol));
-            assert!(result.negative(&db).contains(&wide_protocol));
-        }
-    }
-
-    #[test]
-    fn eliminated_tuple_arm_returns_complement_expansion_budget() {
-        let db = setup_db();
-        let int = KnownClass::Int.to_instance(&db);
-        let str = KnownClass::Str.to_instance(&db);
-        let element = UnionType::from_two_elements(&db, int, str);
-        let wide_length = MAX_INDEXED_PROTOCOL_COMPLEMENT_ALTERNATIVES;
-        let singleton = Type::heterogeneous_tuple(&db, [int]);
-        let wide = Type::heterogeneous_tuple(&db, std::iter::repeat_n(element, wide_length));
-        let tuples = UnionType::from_two_elements(&db, singleton, wide);
-        let singleton_protocol = exact_sequence_protocol(&db, &[int]);
-        let wide_protocol = exact_sequence_protocol(&db, &vec![int; wide_length]);
-
-        let builder = IntersectionBuilder::new(&db)
-            .add_positive(tuples)
-            .add_negative(singleton_protocol)
-            .add_negative(wide_protocol);
-        let result = builder.build();
-
-        let Type::Union(result) = result else {
-            panic!("Expected the wide tuple complement to expand, got {result:?}");
-        };
-        assert_eq!(
-            result.elements(&db).len(),
-            MAX_INDEXED_PROTOCOL_COMPLEMENT_ALTERNATIVES
-        );
-    }
-
-    #[test]
-    fn tuple_protocol_complement_plan_is_bounded() {
-        let db = setup_db();
-        let int = KnownClass::Int.to_instance(&db);
-        let str = KnownClass::Str.to_instance(&db);
-        let bytes = KnownClass::Bytes.to_instance(&db);
-        let zero = Type::int_literal(0);
-        let length = MAX_INDEXED_PROTOCOL_COMPLEMENT_ALTERNATIVES;
-        let first_tuple = Type::heterogeneous_tuple(
-            &db,
-            std::iter::once(UnionType::from_two_elements(&db, int, str))
-                .chain(std::iter::repeat_n(int, length - 1)),
-        );
-        let second_tuple = Type::heterogeneous_tuple(
-            &db,
-            std::iter::once(UnionType::from_two_elements(&db, int, bytes)).chain(
-                std::iter::repeat_n(UnionType::from_two_elements(&db, int, str), length - 1),
-            ),
-        );
-        let first_protocol = exact_sequence_protocol(
-            &db,
-            &std::iter::once(str)
-                .chain(std::iter::repeat_n(zero, length - 1))
-                .collect::<Vec<_>>(),
-        );
-        let second_protocol = exact_sequence_protocol(&db, &vec![int; length]);
-
-        let builder = IntersectionBuilder::new(&db)
-            .add_positive(first_tuple)
-            .add_positive(second_tuple)
-            .add_negative(first_protocol)
-            .add_negative(second_protocol);
-        assert!(
-            builder
-                .plan_indexed_protocol_complements(&builder.indexed_protocol_constraints())
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn tuple_protocol_complement_materialization_budget_is_cumulative() {
-        let db = setup_db();
-        let int = KnownClass::Int.to_instance(&db);
-        let str = KnownClass::Str.to_instance(&db);
-        let bytes = KnownClass::Bytes.to_instance(&db);
-        let int_or_str = UnionType::from_two_elements(&db, int, str);
-        let trailing = MAX_INDEXED_PROTOCOL_COMPLEMENT_ALTERNATIVES;
-        let first_tuple = Type::heterogeneous_tuple(
-            &db,
-            [int_or_str, int_or_str]
-                .into_iter()
-                .chain(std::iter::repeat_n(int, trailing)),
-        );
-        let second_tuple = Type::heterogeneous_tuple(
-            &db,
-            [UnionType::from_two_elements(&db, int, bytes), str]
-                .into_iter()
-                .chain(std::iter::repeat_n(int_or_str, trailing)),
-        );
-        let first_protocol = exact_sequence_protocol(
-            &db,
-            &std::iter::once(str)
-                .chain(std::iter::repeat_n(Type::object(), trailing + 1))
-                .collect::<Vec<_>>(),
-        );
-        let second_protocol = exact_sequence_protocol(
-            &db,
-            &[Type::object(), str]
-                .into_iter()
-                .chain(std::iter::repeat_n(int, trailing))
-                .collect::<Vec<_>>(),
-        );
-
-        for [first, second] in [
-            [first_protocol, second_protocol],
-            [second_protocol, first_protocol],
-        ] {
-            let builder = IntersectionBuilder::new(&db)
-                .add_positive(first_tuple)
-                .add_positive(second_tuple)
-                .add_negative(first)
-                .add_negative(second);
-            assert!(
-                builder
-                    .plan_indexed_protocol_complements(&builder.indexed_protocol_constraints())
-                    .is_ok()
-            );
-        }
-    }
-
-    #[test]
-    fn indexed_protocol_planning_keeps_nested_complement_symbolic() {
-        let db = setup_db();
-        let int = KnownClass::Int.to_instance(&db);
-        let str = KnownClass::Str.to_instance(&db);
-        let element = UnionType::from_two_elements(&db, int, str);
-        let length = 12;
-        let inner_tuple = Type::heterogeneous_tuple(&db, std::iter::repeat_n(element, length));
-        let inner_protocol = exact_sequence_protocol(&db, &vec![int; length]);
-        let remaining = super::build_indexed_protocol_planning_intersection(
-            &db,
-            [inner_tuple],
-            [inner_protocol],
-        );
-
-        let Type::Intersection(remaining) = remaining else {
-            panic!("Expected nested tuple complement to remain symbolic");
-        };
-        assert!(remaining.negative(&db).contains(&inner_protocol));
-    }
-
-    #[test]
-    fn same_position_nested_tuple_complements_remain_symbolic() {
-        let db = setup_db();
-        let int = KnownClass::Int.to_instance(&db);
-        let str = KnownClass::Str.to_instance(&db);
-        let bytes = KnownClass::Bytes.to_instance(&db);
-        let element = UnionType::from_elements(&db, [int, str, bytes]);
         let length = 8;
-        let inner_tuple = Type::heterogeneous_tuple(&db, std::iter::repeat_n(element, length));
-        let int_protocol = exact_sequence_protocol(&db, &vec![int; length]);
-        let str_protocol = exact_sequence_protocol(&db, &vec![str; length]);
-        let int_remaining =
-            super::build_indexed_protocol_planning_intersection(&db, [inner_tuple], [int_protocol]);
-        let str_remaining =
-            super::build_indexed_protocol_planning_intersection(&db, [inner_tuple], [str_protocol]);
-        let outer_tuple = Type::heterogeneous_tuple(&db, std::iter::repeat_n(inner_tuple, length));
-        let mut inner = super::InnerIntersectionBuilder::default();
-        inner.add_positive(&db, outer_tuple);
-
-        let replacements = inner
-            .plan_tuple_replacements(&db, vec![(0, 0, int_remaining), (0, 0, str_remaining)])
-            .expect("Expected nested tuple replacements to remain possible");
-        let [replacement] = replacements.as_slice() else {
-            panic!("Expected one outer tuple replacement");
-        };
-        let Type::Intersection(remaining) = replacement.elements[0] else {
-            panic!("Expected merged nested tuple complements to remain symbolic");
-        };
-        assert!(remaining.negative(&db).contains(&int_protocol));
-        assert!(remaining.negative(&db).contains(&str_protocol));
-    }
-
-    #[test]
-    fn equal_cost_tuple_protocol_complements_are_order_independent() {
-        let db = setup_db();
-        let int = KnownClass::Int.to_instance(&db);
-        let str = KnownClass::Str.to_instance(&db);
-        let bytes = KnownClass::Bytes.to_instance(&db);
-        let int_or_str = UnionType::from_two_elements(&db, int, str);
-        let trailing = MAX_INDEXED_PROTOCOL_COMPLEMENT_ALTERNATIVES + 1;
-        let first_tuple = Type::heterogeneous_tuple(
-            &db,
-            [int_or_str, int_or_str]
-                .into_iter()
-                .chain(std::iter::repeat_n(int, trailing)),
-        );
-        let second_tuple = Type::heterogeneous_tuple(
-            &db,
-            [UnionType::from_two_elements(&db, int, bytes), str]
-                .into_iter()
-                .chain(std::iter::repeat_n(int_or_str, trailing)),
-        );
-        let first_protocol = exact_sequence_protocol(
-            &db,
-            &std::iter::once(str)
-                .chain(std::iter::repeat_n(Type::object(), trailing + 1))
-                .collect::<Vec<_>>(),
-        );
-        let second_protocol = exact_sequence_protocol(
-            &db,
-            &[Type::object(), str]
-                .into_iter()
-                .chain(std::iter::repeat_n(int, trailing))
-                .collect::<Vec<_>>(),
-        );
-        let build = |first, second| {
-            IntersectionBuilder::new(&db)
-                .add_positive(first_tuple)
-                .add_positive(second_tuple)
-                .add_negative(first)
-                .add_negative(second)
-                .build()
-        };
-
-        let first_then_second = build(first_protocol, second_protocol);
-        let second_then_first = build(second_protocol, first_protocol);
-
-        assert!(first_then_second.is_never());
-        assert_eq!(first_then_second, second_then_first);
-    }
-
-    #[test]
-    fn eliminating_tuple_protocol_precedes_cartesian_limit() {
-        let db = setup_db();
-        let int = KnownClass::Int.to_instance(&db);
-        let str = KnownClass::Str.to_instance(&db);
-        let element = UnionType::from_two_elements(&db, int, str);
-        let length = 12;
         let tuple = Type::heterogeneous_tuple(&db, std::iter::repeat_n(element, length));
         let int_protocol = exact_sequence_protocol(&db, &vec![int; length]);
         let str_protocol = exact_sequence_protocol(&db, &vec![str; length]);
@@ -973,15 +432,9 @@ mod tests {
         let int = KnownClass::Int.to_instance(&db);
         let str = KnownClass::Str.to_instance(&db);
         let int_or_str = UnionType::from_two_elements(&db, int, str);
-        let length = MAX_INDEXED_PROTOCOL_COMPLEMENT_ALTERNATIVES + 1;
-        let expansive = Type::heterogeneous_tuple(&db, std::iter::repeat_n(int_or_str, length));
-        let disjoint = Type::heterogeneous_tuple(
-            &db,
-            [str, Type::object()]
-                .into_iter()
-                .chain(std::iter::repeat_n(int_or_str, length - 2)),
-        );
-        let protocol = exact_sequence_protocol(&db, &vec![int; length]);
+        let expansive = Type::heterogeneous_tuple(&db, [int_or_str, int_or_str]);
+        let disjoint = Type::heterogeneous_tuple(&db, [str, Type::object()]);
+        let protocol = exact_sequence_protocol(&db, &[int, int]);
         let build = |first, second, negative| {
             let mut builder = IntersectionBuilder::new(&db)
                 .add_positive(first)
@@ -992,12 +445,9 @@ mod tests {
             builder.build()
         };
 
-        let expansive_then_disjoint = build(expansive, disjoint, true);
-        let disjoint_then_expansive = build(disjoint, expansive, true);
-
-        assert!(expansive_then_disjoint.is_equivalent_to(&db, build(expansive, disjoint, false)));
-        assert!(disjoint_then_expansive.is_equivalent_to(&db, build(disjoint, expansive, false)));
-        for result in [expansive_then_disjoint, disjoint_then_expansive] {
+        for [first, second] in [[expansive, disjoint], [disjoint, expansive]] {
+            let result = build(first, second, true);
+            assert!(result.is_equivalent_to(&db, build(first, second, false)));
             let Type::Intersection(result) = result else {
                 panic!("Expected both tuple constraints to remain in an intersection");
             };
@@ -1006,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn equal_cost_tuple_complement_bases_preserve_same_precision() {
+    fn tuple_protocol_complement_combines_positive_tuple_constraints() {
         let db = setup_db();
         let int = KnownClass::Int.to_instance(&db);
         let str = KnownClass::Str.to_instance(&db);
@@ -1017,7 +467,7 @@ mod tests {
             &db,
             [UnionType::from_two_elements(&db, int, bytes), int_or_str],
         );
-        let expected = Type::heterogeneous_tuple(&db, [int_or_str, str]);
+        let expected = Type::heterogeneous_tuple(&db, [int, str]);
         let protocol = exact_sequence_protocol(&db, &[int, int]);
 
         for [first, second] in [[first_tuple, second_tuple], [second_tuple, first_tuple]] {
@@ -1026,7 +476,25 @@ mod tests {
                 .add_positive(second)
                 .add_negative(protocol)
                 .build();
-            assert!(result.is_assignable_to(&db, expected));
+            assert!(result.is_equivalent_to(&db, expected));
         }
+    }
+
+    #[test]
+    fn simplification_keeps_nested_complement_symbolic() {
+        let db = setup_db();
+        let int = KnownClass::Int.to_instance(&db);
+        let str = KnownClass::Str.to_instance(&db);
+        let element = UnionType::from_two_elements(&db, int, str);
+        let length = 8;
+        let tuple = Type::heterogeneous_tuple(&db, std::iter::repeat_n(element, length));
+        let protocol = exact_sequence_protocol(&db, &vec![int; length]);
+        let remaining =
+            super::build_indexed_protocol_simplification_intersection(&db, [tuple], [protocol]);
+
+        let Type::Intersection(remaining) = remaining else {
+            panic!("Expected nested tuple complement to remain symbolic");
+        };
+        assert!(remaining.negative(&db).contains(&protocol));
     }
 }
