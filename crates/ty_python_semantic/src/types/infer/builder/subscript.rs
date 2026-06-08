@@ -11,7 +11,7 @@ use crate::types::call::CallErrorKind;
 use crate::types::call::bind::CallableDescription;
 use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::diagnostic::{
-    CALL_NON_CALLABLE, INVALID_ARGUMENT_TYPE, INVALID_ASSIGNMENT, INVALID_KEY,
+    self, CALL_NON_CALLABLE, INVALID_ARGUMENT_TYPE, INVALID_ASSIGNMENT, INVALID_KEY,
     INVALID_TYPE_ARGUMENTS, INVALID_TYPE_FORM, NOT_SUBSCRIPTABLE, POSSIBLY_MISSING_IMPLICIT_CALL,
     TypedDictDeleteErrorKind, report_cannot_delete_typed_dict_key,
     report_invalid_arguments_to_annotated, report_invalid_key_on_typed_dict,
@@ -360,7 +360,21 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     {
                         inner_ty
                     } else {
-                        todo_type!("`Unpack[]` special form")
+                        self.store_type_expression_flags(
+                            ast::ExprRef::from(subscript),
+                            TypeExpressionFlags::INVALID_UNPACK,
+                        );
+                        if !inner_ty.is_unknown()
+                            && let Some(builder) =
+                                self.context.report_lint(&INVALID_TYPE_FORM, subscript)
+                        {
+                            diagnostic::add_type_expression_reference_link(
+                                builder.into_diagnostic(
+                                    "`Unpack` can only unpack a tuple type or `TypeVarTuple`",
+                                ),
+                            );
+                        }
+                        Type::unknown()
                     };
                 }
                 SpecialFormType::LegacyStdlibAlias(alias) => {
@@ -1329,6 +1343,24 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         expr_context: ExprContext,
     ) -> Type<'db> {
         let db = self.db();
+
+        if matches!(
+            value_ty,
+            Type::SpecialForm(SpecialFormType::Generic | SpecialFormType::Protocol)
+        ) {
+            let has_invalid_unpack_argument = match subscript.slice.as_ref() {
+                ast::Expr::Tuple(tuple) => tuple.elts.iter().any(|argument| {
+                    self.type_expression_flags(argument)
+                        .contains(TypeExpressionFlags::INVALID_UNPACK)
+                }),
+                argument => self
+                    .type_expression_flags(argument)
+                    .contains(TypeExpressionFlags::INVALID_UNPACK),
+            };
+            if has_invalid_unpack_argument {
+                return Type::unknown();
+            }
+        }
 
         // Special typing forms for which subscriptions are context-dependent are parsed here,
         // outside of `Type::subscript`, which is a pure function that doesn't depend on the
