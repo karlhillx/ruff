@@ -151,9 +151,34 @@ impl<'db> TupleType<'db> {
     pub(crate) fn new(db: &'db dyn Db, spec: &TupleSpec<'db>) -> Option<Self> {
         // If a fixed-length (i.e., mandatory) element of the tuple is `Never`, then it's not
         // possible to instantiate the tuple as a whole.
-        if spec.fixed_elements().any(Type::is_never) {
-            return None;
+        let mut unpacked_typevartuple = None;
+        for (index, element) in spec.fixed_elements().enumerate() {
+            if element.is_never() {
+                return None;
+            }
+            if matches!(spec, TupleSpec::Fixed(_))
+                && unpacked_typevartuple.is_none()
+                && let Type::TypeVar(typevar) = element
+                && typevar.is_typevartuple(db)
+            {
+                unpacked_typevartuple = Some((index, *typevar));
+            }
         }
+
+        // A `TypeVarTuple` can only reach a tuple spec as an unpacked element. Normalize it to the
+        // variable-length representation used for variadic matching and substitution.
+        let normalized = if let Some((index, typevar)) = unpacked_typevartuple
+            && let TupleSpec::Fixed(tuple) = spec
+        {
+            Some(VariableLengthTuple::mixed(
+                tuple.elements_slice()[..index].iter().copied(),
+                Type::TypeVar(typevar),
+                tuple.elements_slice()[index + 1..].iter().copied(),
+            ))
+        } else {
+            None
+        };
+        let spec = normalized.as_ref().unwrap_or(spec);
 
         // If the variable-length portion is Never, it can only be instantiated with zero elements.
         // That means this isn't a variable-length tuple after all!

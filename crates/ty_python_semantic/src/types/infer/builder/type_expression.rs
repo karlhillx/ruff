@@ -1081,8 +1081,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                             && typevar.is_typevartuple(self.db())
                         {
                             report_too_many_unpacked_tuples();
-                            element_types =
-                                element_types.concat_variadic_typevar(self.db(), typevar);
+                            element_types.push(element_ty);
                         } else {
                             // TODO: emit a diagnostic
                         }
@@ -1122,33 +1121,27 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     InferenceFlags::IN_VALID_UNPACK_CONTEXT,
                     previously_in_valid_unpack_context,
                 );
-                let single_element_is_unpack = if let ast::Expr::Starred(_) = single_element {
-                    true
-                } else if let ast::Expr::Subscript(ast::ExprSubscript { value, .. }) =
-                    single_element
-                {
-                    self.expression_type(value) == Type::SpecialForm(SpecialFormType::Unpack)
-                } else {
-                    false
-                };
-                if single_element_is_unpack
-                    && let Some(inner_tuple) =
+                let single_element_is_unpack = matches!(single_element, ast::Expr::Starred(_))
+                    || matches!(
+                        single_element,
+                        ast::Expr::Subscript(ast::ExprSubscript { value, .. })
+                            if self.expression_type(value)
+                                == Type::SpecialForm(SpecialFormType::Unpack)
+                    );
+                if single_element_is_unpack {
+                    if let Some(inner_tuple) =
                         single_element_ty.exact_tuple_instance_spec(self.db())
-                {
-                    TupleType::new(self.db(), &inner_tuple)
-                } else if single_element_is_unpack
-                    && let Type::TypeVar(typevar) = single_element_ty
-                    && typevar.is_typevartuple(self.db())
-                {
-                    TupleType::new(
-                        self.db(),
-                        &TupleSpecBuilder::with_capacity(0)
-                            .concat_variadic_typevar(self.db(), typevar)
-                            .build(),
-                    )
-                } else {
-                    TupleType::heterogeneous(self.db(), std::iter::once(single_element_ty))
+                    {
+                        return TupleType::new(self.db(), &inner_tuple);
+                    } else if let Type::TypeVar(typevar) = single_element_ty
+                        && typevar.is_typevartuple(self.db())
+                    {
+                        let mut tuple_spec = TupleSpecBuilder::with_capacity(1);
+                        tuple_spec.push(Type::TypeVar(typevar));
+                        return TupleType::new(self.db(), &tuple_spec.build());
+                    }
                 }
+                TupleType::heterogeneous(self.db(), std::iter::once(single_element_ty))
             }
         }
     }
