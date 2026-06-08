@@ -310,6 +310,9 @@ def test_match_exact_tuple_multiple_negative_constraints(
         case [int(), str()]:
             pass
         case _:
+            # TODO: Restore the previous precise result,
+            # `tuple[str, int | str] | tuple[int | str, int]`, without expanding
+            # tuple complements into a potentially exponential union.
             # revealed: tuple[int | str, int | str] & ~<Protocol with members '__getitem__', '__len__'>
             reveal_type(value)
 
