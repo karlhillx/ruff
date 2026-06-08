@@ -2615,21 +2615,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
                 let mut parameters = Vec::with_capacity(params.len());
 
-                // Whether to infer `Todo` for the parameters
-                let mut return_todo = false;
-
                 let previously_in_valid_unpack_context = self
                     .context
                     .inference_flags
                     .replace(InferenceFlags::IN_VALID_UNPACK_CONTEXT, true);
                 for param in params {
                     let param_type = self.infer_type_expression(param);
-                    // This is similar to what we currently do for inferring tuple type expression.
-                    // We currently infer `Todo` for the parameters to avoid invalid diagnostics
-                    // when trying to check for assignability or any other relation. For example,
-                    // `*tuple[int, str]`, `Unpack[]`, etc. are not yet supported.
-                    return_todo |= param_type.is_todo()
-                        && matches!(param, ast::Expr::Starred(_) | ast::Expr::Subscript(_));
                     let is_unpack = self
                         .type_expression_flags(param)
                         .contains(TypeExpressionFlags::UNPACK);
@@ -2664,12 +2655,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     previously_in_valid_unpack_context,
                 );
 
-                return Some(if return_todo {
-                    // TODO: `Unpack`
-                    Parameters::todo()
-                } else {
-                    Parameters::new(self.db(), parameters)
-                });
+                return Some(Parameters::new(self.db(), parameters));
             }
             ast::Expr::Subscript(subscript) => {
                 let value_ty = self.infer_expression(&subscript.value, TypeContext::default());
