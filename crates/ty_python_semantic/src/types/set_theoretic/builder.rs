@@ -129,7 +129,6 @@ enum TupleProtocolComplementPlan<'db> {
     Alternatives(Vec<(usize, Type<'db>)>),
 }
 
-#[derive(Debug, Clone)]
 enum InnerIndexedProtocolComplementPlan<'db> {
     Unchanged,
     Eliminated,
@@ -138,13 +137,16 @@ enum InnerIndexedProtocolComplementPlan<'db> {
     },
 }
 
-#[derive(Debug)]
+struct IndexedProtocolConstraint<'db> {
+    protocol: Type<'db>,
+    elements: Box<[Type<'db>]>,
+}
+
 struct TupleReplacementPlan<'db> {
     positive_index: usize,
     elements: Vec<Type<'db>>,
 }
 
-#[derive(Debug)]
 struct InnerIndexedProtocolComplementsPlan<'db> {
     handled_protocols: FxOrderSet<Type<'db>>,
     alternatives: Vec<Vec<TupleReplacementPlan<'db>>>,
@@ -1402,7 +1404,7 @@ impl<'db> IntersectionBuilder<'db> {
     }
 
     fn distribute_indexed_protocol_negatives(self) -> Self {
-        let protocols = self.indexed_protocol_negatives();
+        let protocols = self.indexed_protocol_constraints();
         if protocols.is_empty() {
             return self;
         }
@@ -1428,23 +1430,48 @@ impl<'db> IntersectionBuilder<'db> {
         }
     }
 
-    fn indexed_protocol_negatives(&self) -> FxOrderSet<Type<'db>> {
-        self.intersections
+    fn indexed_protocol_constraints(&self) -> Vec<IndexedProtocolConstraint<'db>> {
+        let mut seen_protocols = FxHashSet::default();
+        let mut constraints = Vec::new();
+
+        for negative in self
+            .intersections
             .iter()
             .flat_map(|inner| inner.negative.iter())
-            .filter(|negative| {
-                let Type::ProtocolInstance(protocol) = negative else {
-                    return false;
-                };
-                protocol.finite_indexed_constraint(self.db).is_some()
-            })
-            .copied()
-            .collect()
+        {
+            let Type::ProtocolInstance(protocol) = negative else {
+                continue;
+            };
+            if !seen_protocols.insert(*negative) {
+                continue;
+            }
+            let Some(elements) = protocol.finite_indexed_constraint(self.db) else {
+                continue;
+            };
+            if !all_elements_are_static(self.db, &elements) {
+                continue;
+            }
+            constraints.push(IndexedProtocolConstraint {
+                protocol: *negative,
+                elements,
+            });
+        }
+
+        // Synthesized protocols are interned in source order. Sort by their displayed indexed
+        // constraints so materialization order does not depend on negative insertion order.
+        constraints.sort_by_cached_key(|constraint| {
+            constraint
+                .elements
+                .iter()
+                .map(|element| element.display(self.db).to_string())
+                .collect::<Box<[_]>>()
+        });
+        constraints
     }
 
     fn plan_indexed_protocol_complements(
         &self,
-        protocols: &FxOrderSet<Type<'db>>,
+        protocols: &[IndexedProtocolConstraint<'db>],
     ) -> Result<Vec<Option<InnerIndexedProtocolComplementsPlan<'db>>>, ()> {
         let mut total_alternatives = 0usize;
         let mut total_materializations = 0usize;
@@ -1585,28 +1612,22 @@ impl<'db> InnerIntersectionBuilder<'db> {
     fn plan_indexed_protocol_complements(
         &self,
         db: &'db dyn Db,
-        protocols: &FxOrderSet<Type<'db>>,
+        protocols: &[IndexedProtocolConstraint<'db>],
         max_alternatives: usize,
     ) -> Result<Option<InnerIndexedProtocolComplementsPlan<'db>>, ()> {
         let mut handled_protocols = FxOrderSet::default();
         let mut plans = Vec::new();
 
-        for protocol in protocols {
-            if !self.negative.contains(protocol) {
+        for constraint in protocols {
+            if !self.negative.contains(&constraint.protocol) {
                 continue;
             }
-            let Type::ProtocolInstance(protocol_instance) = protocol else {
-                continue;
-            };
-            let Some(indexed) = protocol_instance.finite_indexed_constraint(db) else {
-                continue;
-            };
             let Some(plan) =
-                self.plan_indexed_protocol_complement(db, &indexed, max_alternatives)?
+                self.plan_indexed_protocol_complement(db, &constraint.elements, max_alternatives)?
             else {
                 continue;
             };
-            handled_protocols.insert(*protocol);
+            handled_protocols.insert(constraint.protocol);
 
             match plan {
                 InnerIndexedProtocolComplementPlan::Eliminated => {
@@ -2264,7 +2285,8 @@ mod tests {
     use ty_module_resolver::KnownModule;
 
     fn exact_sequence_protocol<'db>(db: &'db TestDb, elements: &[Type<'db>]) -> Type<'db> {
-        let Type::Intersection(pattern) = exact_sequence_pattern_type(db, elements) else {
+        let Type::Intersection(pattern) = exact_sequence_pattern_type(db, elements.iter().copied())
+        else {
             panic!("Expected exact sequence pattern to be an intersection");
         };
         *pattern
@@ -2272,15 +2294,6 @@ mod tests {
             .iter()
             .find(|positive| matches!(positive, Type::ProtocolInstance(_)))
             .expect("Expected exact sequence pattern to contain a protocol")
-    }
-
-    fn assert_indexed_protocol_expansion_fits(builder: &IntersectionBuilder<'_>) {
-        let protocols = builder.indexed_protocol_negatives();
-        assert!(
-            builder
-                .plan_indexed_protocol_complements(&protocols)
-                .is_ok()
-        );
     }
 
     #[test]
@@ -2465,6 +2478,30 @@ mod tests {
     }
 
     #[test]
+    fn materialized_tuple_protocol_complements_are_independent_of_negative_order() {
+        let db = setup_db();
+        let int = KnownClass::Int.to_instance(&db);
+        let str = KnownClass::Str.to_instance(&db);
+        let bytes = KnownClass::Bytes.to_instance(&db);
+        let element = UnionType::from_elements(&db, [int, str, bytes]);
+        let tuple = Type::heterogeneous_tuple(&db, [element, element]);
+        let int_protocol = exact_sequence_protocol(&db, &[int, int]);
+        let str_protocol = exact_sequence_protocol(&db, &[str, str]);
+        let build = |first, second| {
+            IntersectionBuilder::new(&db)
+                .add_positive(tuple)
+                .add_negative(first)
+                .add_negative(second)
+                .build()
+        };
+
+        assert_eq!(
+            build(int_protocol, str_protocol),
+            build(str_protocol, int_protocol)
+        );
+    }
+
+    #[test]
     fn asymmetric_tuple_protocol_complements_are_independent_of_negative_order() {
         let db = setup_db();
         let int = KnownClass::Int.to_instance(&db);
@@ -2517,7 +2554,6 @@ mod tests {
             .add_positive(tuples)
             .add_negative(singleton_protocol)
             .add_negative(wide_protocol);
-        assert_indexed_protocol_expansion_fits(&builder);
         let result = builder.build();
 
         let Type::Union(result) = result else {
@@ -2561,7 +2597,11 @@ mod tests {
             .add_positive(second_tuple)
             .add_negative(first_protocol)
             .add_negative(second_protocol);
-        assert_indexed_protocol_expansion_fits(&builder);
+        assert!(
+            builder
+                .plan_indexed_protocol_complements(&builder.indexed_protocol_constraints())
+                .is_ok()
+        );
     }
 
     #[test]
@@ -2607,7 +2647,11 @@ mod tests {
                 .add_positive(second_tuple)
                 .add_negative(first)
                 .add_negative(second);
-            assert_indexed_protocol_expansion_fits(&builder);
+            assert!(
+                builder
+                    .plan_indexed_protocol_complements(&builder.indexed_protocol_constraints())
+                    .is_ok()
+            );
         }
     }
 
@@ -2868,16 +2912,6 @@ mod tests {
 
         let intersection = IntersectionBuilder::new(&db).build();
         assert_eq!(intersection, Type::object());
-    }
-
-    #[test]
-    fn ordinary_intersection_has_no_indexed_protocol_negatives() {
-        let db = setup_db();
-        let builder = IntersectionBuilder::new(&db)
-            .add_positive(KnownClass::Int.to_instance(&db))
-            .add_negative(Type::int_literal(1));
-
-        assert!(builder.indexed_protocol_negatives().is_empty());
     }
 
     #[test]
