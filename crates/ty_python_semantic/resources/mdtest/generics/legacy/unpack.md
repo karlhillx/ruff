@@ -139,12 +139,20 @@ Ts = TypeVarTuple("Ts")
 class Pair(Generic[Unpack[Ts], U]): ...
 
 def invalid(
-    # error: [invalid-type-form] "`Unpack` can only be used with a fixed tuple type in this context"
+    # error: [invalid-type-form] "`Unpack` can only unpack a tuple type or `TypeVarTuple`"
     non_tuple: Pair[Unpack[int], str],
     # error: [invalid-type-form] "Multiple unpacked variadic tuples are not allowed in a `tuple` specialization"
     multiple: tuple[Unpack[Ts], Unpack[tuple[str, ...]]],
 ) -> None:
     reveal_type(non_tuple)  # revealed: Pair[*tuple[Unknown, ...], str]
+
+# error: [invalid-type-form] "`Unpack` can only unpack a tuple type or `TypeVarTuple`"
+def invalid_vararg(*args: Unpack[int]) -> None:
+    reveal_type(args)  # revealed: tuple[Unknown, ...]
+
+# error: [invalid-type-form] "`Unpack` can only unpack a tuple type or `TypeVarTuple`"
+def invalid_stringified_vararg(*args: "Unpack[int]") -> None:
+    reveal_type(args)  # revealed: tuple[Unknown, ...]
 
 # error: [invalid-type-form] "`Unpack` cannot be nested"
 def nested(*args: Unpack[Unpack[tuple[int, ...]]]) -> None: ...

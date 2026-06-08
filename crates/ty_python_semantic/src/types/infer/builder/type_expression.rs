@@ -188,6 +188,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 let value_ty = self.infer_expression(value, TypeContext::default());
 
                 if is_dotted_name(value) {
+                    // Preserve the flag for another `Unpack` so that nested unpacking emits a
+                    // diagnostic. Other subscripts are no longer the direct unpack operand.
                     let previously_in_unpack_type_argument =
                         if value_ty == Type::SpecialForm(SpecialFormType::Unpack) {
                             None
@@ -891,6 +893,17 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         {
             starred_type
         } else {
+            self.store_type_expression_flags(
+                ast::ExprRef::from(starred),
+                TypeExpressionFlags::INVALID_UNPACK,
+            );
+            if !starred_type.is_unknown()
+                && let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, starred)
+            {
+                diagnostic::add_type_expression_reference_link(
+                    builder.into_diagnostic("`*` can only unpack a tuple type or `TypeVarTuple`"),
+                );
+            }
             Type::homogeneous_tuple(self.db(), Type::unknown())
         }
     }
@@ -2361,6 +2374,14 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         ast::ExprRef::from(subscript),
                         TypeExpressionFlags::INVALID_UNPACK,
                     );
+                    if !inner_ty.is_unknown()
+                        && let Some(builder) =
+                            self.context.report_lint(&INVALID_TYPE_FORM, subscript)
+                    {
+                        diagnostic::add_type_expression_reference_link(builder.into_diagnostic(
+                            "`Unpack` can only unpack a tuple type or `TypeVarTuple`",
+                        ));
+                    }
                     Type::homogeneous_tuple(self.db(), Type::unknown())
                 }
             }

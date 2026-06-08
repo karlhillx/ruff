@@ -558,6 +558,24 @@ def valid[*Ts](x: tuple[*Ts]) -> tuple[*Ts]:
     return x
 ```
 
+### Invalid unpack operand
+
+Only tuple types and type variable tuples can be unpacked in a type expression.
+
+```py
+# error: [invalid-type-form] "`*` can only unpack a tuple type or `TypeVarTuple`"
+def invalid(*args: *int) -> None:
+    reveal_type(args)  # revealed: tuple[Unknown, ...]
+
+class Pair[*Ts, U]: ...
+
+def invalid_generic(
+    # error: [invalid-type-form] "`*` can only unpack a tuple type or `TypeVarTuple`"
+    value: Pair[*int, str],
+) -> None:
+    reveal_type(value)  # revealed: Pair[*tuple[Unknown, ...], str]
+```
+
 ### Only one variadic unpack
 
 ```py
