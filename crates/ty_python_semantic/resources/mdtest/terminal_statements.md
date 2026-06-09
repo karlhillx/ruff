@@ -854,7 +854,7 @@ If only some overloads of a function are marked with `NoReturn`, we should run t
 evaluation algorithm when evaluating the constraints.
 
 ```py
-from typing import NoReturn, overload
+from typing import Literal, NoReturn, overload
 
 @overload
 def f(x: int) -> NoReturn: ...
@@ -865,6 +865,30 @@ def f(x): ...
 # No errors
 def _() -> NoReturn:
     f(3)
+
+def _(x: int) -> NoReturn:
+    f(x)
+
+@overload
+def warn_or_fail(*args: object, fail: Literal[True]) -> NoReturn: ...
+@overload
+def warn_or_fail(*args: object, fail: Literal[False]) -> None: ...
+def warn_or_fail(*args: object, fail: bool): ...
+
+# Starred arguments must not prevent overload selection from proving that the call is terminal.
+def _(*args: object) -> NoReturn:
+    warn_or_fail(*args, fail=True)
+
+# A failed call must not make following statements unreachable based on a partially inferred
+# argument list.
+@overload
+def invalid(data: str, kind: Literal["valid"]) -> NoReturn: ...
+@overload
+def invalid(data: list[object], kind: Literal["valid"]) -> int: ...
+def invalid(data, kind): ...
+def _():
+    invalid([], "invalid")  # error: [no-matching-overload]
+    invalid([], "invalid")  # error: [no-matching-overload]
 
 # This should be an error because of implicitly returning `None`
 # error: [invalid-return-type]
@@ -878,16 +902,26 @@ If a generic function's return type depends on a type variable, and the argument
 that type variable to `Never`, the call should still be treated as terminal.
 
 ```py
-from typing import TypeVar, NoReturn
+from typing import NoReturn, TypeVar
 
 T = TypeVar("T")
 
 def identity(x: T) -> T:
     return x
 
+def collect(x: T) -> list[T]:
+    return [x]
+
 # No "implicitly returns `None`" diagnostic
 def _() -> NoReturn:
     identity(exit())
+
+def _(x: NoReturn) -> NoReturn:
+    identity(x)
+
+# Argument evaluation is terminal even though `list[Never]` is inhabited.
+def _() -> NoReturn:
+    collect(exit())
 
 def _(flag: bool):
     if flag:
@@ -897,6 +931,17 @@ def _(flag: bool):
         identity(exit())
 
     reveal_type(x)  # revealed: Literal["test"]
+```
+
+### Special calls
+
+Terminal arguments must be detected when inferring the enclosing special call.
+
+```py
+from typing import NoReturn
+
+def _() -> NoReturn:
+    type(exit())
 ```
 
 ### Other callables
@@ -936,6 +981,9 @@ from typing import NoReturn
 async def stop() -> NoReturn:
     raise NotImplementedError
 
+async def stop_with_message(message: object) -> NoReturn:
+    raise NotImplementedError
+
 async def main(flag: bool):
     if flag:
         x = "terminal"
@@ -945,6 +993,30 @@ async def main(flag: bool):
         pass
 
     reveal_type(x)  # revealed: Literal["test"]
+
+async def main_with_message(message: object) -> NoReturn:
+    await stop_with_message(message)
+
+async def main_with_local() -> NoReturn:
+    message = object()
+    await stop_with_message(message)
+```
+
+### Calls in exception handlers
+
+Local exception bindings must not prevent a call from being treated as terminal.
+
+```py
+from typing import NoReturn
+
+async def raise_failure(error: BaseException) -> NoReturn:
+    raise error
+
+async def _(error: BaseException) -> NoReturn:
+    try:
+        raise error
+    except BaseException as caught:
+        await raise_failure(caught)
 ```
 
 ## Nested functions

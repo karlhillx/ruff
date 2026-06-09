@@ -2,6 +2,7 @@ use crate::ast_node_ref::AstNodeRef;
 use crate::db::Db;
 use crate::scope::ScopeId;
 use ruff_db::files::File;
+use ruff_db::parsed::ParsedModuleRef;
 use ruff_python_ast as ast;
 use salsa;
 
@@ -69,5 +70,22 @@ impl<'db> Expression<'db> {
 
     pub fn file(self, db: &'db dyn Db) -> File {
         self.scope_id(db).file(db)
+    }
+
+    /// Creates an independently inferable handle for a subexpression of this expression.
+    #[must_use]
+    pub fn sub_expression(
+        self,
+        db: &'db dyn Db,
+        module: &ParsedModuleRef,
+        node: &ast::Expr,
+    ) -> Self {
+        Self::new(
+            db,
+            self.scope(db),
+            AstNodeRef::new(module, node),
+            None,
+            ExpressionKind::Normal,
+        )
     }
 }

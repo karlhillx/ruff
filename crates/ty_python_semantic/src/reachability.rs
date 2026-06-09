@@ -204,21 +204,25 @@ use crate::{
         singleton_pattern_type,
     },
 };
+use ruff_db::parsed::parsed_module;
 use ruff_index::IndexSlice;
+use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
 use ruff_text_size::TextRange;
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_python_core::{
     BindingWithConstraints, DeclarationWithConstraint, DeclarationsIterator, FileScopeId,
     ScopedDefinitionId, SemanticIndex, Truthiness, UseDefMap,
-    definition::DefinitionState,
+    ast_ids::HasScopedUseId,
+    definition::{DefinitionKind, DefinitionState},
+    expression::Expression,
     place::ScopedPlaceId,
     place_table,
     predicate::{
-        CallableAndCallExpr, PatternPredicate, PatternPredicateKind, Predicate, PredicateNode,
-        ScopedPredicateId,
+        PatternPredicate, PatternPredicateKind, Predicate, PredicateNode, ScopedPredicateId,
     },
     reachability_constraints::{ReachabilityConstraints, ScopedReachabilityConstraintId},
+    semantic_index,
 };
 
 /// Narrow `subject_ty` by all preceding unguarded match patterns.
@@ -1051,7 +1055,7 @@ fn analyze_single_pattern_predicate_kind<'db>(
     }
 }
 
-fn analyze_single(db: &dyn Db, predicate: &Predicate) -> Truthiness {
+fn analyze_single<'db>(db: &'db dyn Db, predicate: &Predicate<'db>) -> Truthiness {
     let _span = tracing::trace_span!("analyze_single", ?predicate).entered();
 
     match predicate.node {
@@ -1060,65 +1064,9 @@ fn analyze_single(db: &dyn Db, predicate: &Predicate) -> Truthiness {
                 .bool(db)
                 .negate_if(!predicate.is_positive)
         }
-        PredicateNode::IsNonTerminalCall(CallableAndCallExpr {
-            callable,
-            call_expr,
-            is_await,
-        }) => {
-            // We first infer just the type of the callable. In the most likely case that the
-            // function is not marked with `NoReturn`, or that it always returns `NoReturn`,
-            // doing so allows us to avoid the more expensive work of inferring the entire call
-            // expression (which could involve inferring argument types to possibly run the overload
-            // selection algorithm).
-            // Avoiding this on the happy-path is important because these constraints can be
-            // very large in number, since we add them on all statement level function calls.
-            let ty = infer_same_file_expression_type(db, callable, TypeContext::default());
-
-            // Short-circuit for well known types that are known not to return `Never` when called.
-            // Without the short-circuit, we've seen that threads keep blocking each other
-            // because they all try to acquire Salsa's `CallableType` lock that ensures each type
-            // is only interned once. The lock is so heavily congested because there are only
-            // very few dynamic types, in which case Salsa's sharding the locks by value
-            // doesn't help much.
-            // See <https://github.com/astral-sh/ty/issues/968>.
-            if matches!(ty, Type::Dynamic(_)) {
-                return Truthiness::AlwaysTrue.negate_if(!predicate.is_positive);
-            }
-
-            let overloads_iterator = if let Some(callable) = ty
-                .try_upcast_to_callable(db)
-                .and_then(CallableTypes::exactly_one)
-            {
-                callable.signatures(db).overloads.iter()
-            } else {
-                return Truthiness::AlwaysTrue.negate_if(!predicate.is_positive);
-            };
-
-            let mut no_overloads_return_never = true;
-            let mut all_overloads_return_never = true;
-            let mut any_overload_is_generic = false;
-
-            for overload in overloads_iterator {
-                let returns_never = overload.return_ty.is_equivalent_to(db, Type::Never);
-                no_overloads_return_never &= !returns_never;
-                all_overloads_return_never &= returns_never;
-                any_overload_is_generic |= overload.return_ty.has_typevar(db);
-            }
-
-            if no_overloads_return_never && !any_overload_is_generic && !is_await {
-                Truthiness::AlwaysTrue
-            } else if all_overloads_return_never {
-                Truthiness::AlwaysFalse
-            } else {
-                let call_expr_ty =
-                    infer_same_file_expression_type(db, call_expr, TypeContext::default());
-                if call_expr_ty.is_equivalent_to(db, Type::Never) {
-                    Truthiness::AlwaysFalse
-                } else {
-                    Truthiness::AlwaysTrue
-                }
-            }
-            .negate_if(!predicate.is_positive)
+        PredicateNode::IsNonTerminalCall(call) => {
+            analyze_non_terminal_call(db, call.call_expr, call.callable, call.is_await)
+                .negate_if(!predicate.is_positive)
         }
         PredicateNode::Pattern(inner) => analyze_pattern_predicate(db, inner),
         PredicateNode::StarImportPlaceholder(star_import) => {
@@ -1161,6 +1109,165 @@ fn analyze_single(db: &dyn Db, predicate: &Predicate) -> Truthiness {
                 Place::Undefined => Truthiness::AlwaysFalse,
             }
         }
+    }
+}
+
+fn analyze_non_terminal_call<'db>(
+    db: &'db dyn Db,
+    call_expr: Expression<'db>,
+    callable: Expression<'db>,
+    is_await: bool,
+) -> Truthiness {
+    // Inferring only the callable avoids the overload-selection work needed by full call
+    // inference for most statement-level calls.
+    let ty = infer_same_file_expression_type(db, callable, TypeContext::default());
+
+    // See <https://github.com/astral-sh/ty/issues/968>.
+    if matches!(ty, Type::Dynamic(_)) {
+        return Truthiness::AlwaysTrue;
+    }
+
+    let overloads_iterator = if let Some(callable) = ty
+        .try_upcast_to_callable(db)
+        .and_then(CallableTypes::exactly_one)
+    {
+        callable.signatures(db).overloads.iter()
+    } else {
+        return Truthiness::AlwaysTrue;
+    };
+
+    let mut no_overloads_return_never = true;
+    let mut all_overloads_return_never = true;
+    let mut any_overload_is_generic = false;
+
+    for overload in overloads_iterator {
+        let return_ty = overload.return_ty.resolve_type_alias(db);
+        let returns_never = return_ty.is_equivalent_to(db, Type::Never);
+        no_overloads_return_never &= !returns_never;
+        all_overloads_return_never &= returns_never;
+        any_overload_is_generic |= return_ty.has_typevar(db);
+    }
+
+    if no_overloads_return_never && !any_overload_is_generic && !is_await {
+        return Truthiness::AlwaysTrue;
+    }
+    if all_overloads_return_never {
+        return Truthiness::AlwaysFalse;
+    }
+
+    if any_overload_is_generic {
+        analyze_generic_call(db, call_expr)
+    } else if infer_same_file_expression_type(db, call_expr, TypeContext::default())
+        .is_equivalent_to(db, Type::Never)
+    {
+        Truthiness::AlwaysFalse
+    } else {
+        Truthiness::AlwaysTrue
+    }
+}
+
+#[salsa::tracked(
+    cycle_initial = |_, _, _| Truthiness::AlwaysTrue,
+    heap_size = get_size2::GetSize::get_heap_size
+)]
+fn analyze_generic_call<'db>(db: &'db dyn Db, call_expr: Expression<'db>) -> Truthiness {
+    let module = parsed_module(db, call_expr.file(db)).load(db);
+    let call = match call_expr.node_ref(db).node(&module) {
+        ast::Expr::Call(call) => call,
+        ast::Expr::Await(await_expr) => {
+            let Some(call) = await_expr.value.as_call_expr() else {
+                return Truthiness::AlwaysTrue;
+            };
+            call
+        }
+        _ => return Truthiness::AlwaysTrue,
+    };
+
+    let nested_call = |argument: &ast::Expr| {
+        let (call, is_await) = match argument {
+            ast::Expr::Call(call) => (call, false),
+            ast::Expr::Await(await_expr) => (await_expr.value.as_call_expr()?, true),
+            _ => return None,
+        };
+        let make_expression = |node| call_expr.sub_expression(db, &module, node);
+        Some((
+            make_expression(argument),
+            make_expression(&call.func),
+            is_await,
+        ))
+    };
+
+    // Argument expressions are evaluated before the call itself.
+    if call
+        .arguments
+        .args
+        .iter()
+        .chain(call.arguments.keywords.iter().map(|keyword| &keyword.value))
+        .filter_map(nested_call)
+        .any(|(call_expr, callable, is_await)| {
+            analyze_non_terminal_call(db, call_expr, callable, is_await).is_always_false()
+        })
+    {
+        return Truthiness::AlwaysFalse;
+    }
+
+    let index = semantic_index(db, call_expr.file(db));
+    if !call
+        .arguments
+        .args
+        .iter()
+        .chain(call.arguments.keywords.iter().map(|keyword| &keyword.value))
+        .all(|argument| can_infer_generic_call_argument(db, index, call_expr, argument))
+    {
+        return Truthiness::AlwaysTrue;
+    }
+
+    if infer_same_file_expression_type(db, call_expr, TypeContext::default())
+        .is_equivalent_to(db, Type::Never)
+    {
+        Truthiness::AlwaysFalse
+    } else {
+        Truthiness::AlwaysTrue
+    }
+}
+
+/// Returns whether inferring a generic call argument avoids ordinary local binding reachability.
+fn can_infer_generic_call_argument<'db>(
+    db: &'db dyn Db,
+    index: &SemanticIndex<'db>,
+    call_expr: Expression<'db>,
+    argument: &ast::Expr,
+) -> bool {
+    match argument {
+        ast::Expr::NoneLiteral(_)
+        | ast::Expr::NumberLiteral(_)
+        | ast::Expr::BooleanLiteral(_)
+        | ast::Expr::StringLiteral(_)
+        | ast::Expr::BytesLiteral(_)
+        | ast::Expr::EllipsisLiteral(_) => true,
+        ast::Expr::Attribute(attribute) => {
+            can_infer_generic_call_argument(db, index, call_expr, &attribute.value)
+        }
+        ast::Expr::Name(name) => {
+            let use_def = index.use_def_map(call_expr.scope(db).file_scope_id(db));
+            let mut has_parameter_binding = false;
+            use_def
+                .bindings_at_use(name.scoped_use_id(db, call_expr.file(db)))
+                .all(|binding| match binding.binding {
+                    DefinitionState::Defined(definition)
+                        if matches!(
+                            definition.kind(db),
+                            DefinitionKind::Parameter(_) | DefinitionKind::LambdaParameter(_)
+                        ) =>
+                    {
+                        has_parameter_binding = true;
+                        true
+                    }
+                    _ => false,
+                })
+                && has_parameter_binding
+        }
+        _ => false,
     }
 }
 
