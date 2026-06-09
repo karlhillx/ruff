@@ -310,10 +310,7 @@ def test_match_exact_tuple_multiple_negative_constraints(
         case [int(), str()]:
             pass
         case _:
-            # TODO: Restore the previous precise result,
-            # `tuple[str, int | str] | tuple[int | str, int]`, without expanding
-            # tuple complements into a potentially exponential union.
-            # revealed: tuple[int | str, int | str] & ~<Protocol with members '__getitem__', '__len__'>
+            # revealed: tuple[str, int | str] | tuple[int | str, int]
             reveal_type(value)
 
 def test_match_exact_tuple_multiple_negative_constraints_assignability(
@@ -323,9 +320,7 @@ def test_match_exact_tuple_multiple_negative_constraints_assignability(
         case [int(), str()]:
             raise ValueError
         case _:
-            # TODO: This branch satisfies the declared return type, but proving that
-            # requires expanding the tuple complement into a potentially exponential union.
-            return value  # error: [invalid-return-type]
+            return value
 
 def test_match_exact_mutable_sequence_negative(value: list[int]) -> None:
     match value:
