@@ -36,24 +36,38 @@ fn build_indexed_protocol_simplification_intersection<'db>(
     builder.build_without_indexed_protocol_simplification()
 }
 
+/// Result of subtracting one finite indexed protocol from an exact tuple.
 #[derive(Debug, Eq, PartialEq)]
 enum TupleProtocolComplement<'db> {
+    /// The tuple or protocol contains gradual or unsupported element types.
     NotApplicable,
+    /// The tuple is already disjoint from the protocol, so the complement adds no constraint.
     Redundant,
+    /// Every tuple value satisfies the protocol, so its complement eliminates the branch.
     Eliminated,
+    /// Each entry identifies a tuple position and the element type that violates the protocol.
     Alternatives(Vec<(usize, Type<'db>)>),
 }
 
+/// A synthesized protocol and its decoded element constraint for each exact index.
 struct IndexedProtocolConstraint<'db> {
     protocol: Type<'db>,
     elements: Box<[Type<'db>]>,
 }
 
+/// The combined exact-tuple view of all tuple positives in one intersection branch.
+///
+/// `positive_indices` records which original positives must be replaced when the combined tuple is
+/// refined or expanded.
 struct StaticTupleIntersection<'db> {
     positive_indices: Vec<usize>,
     tuple: TupleSpec<'db>,
 }
 
+/// A preflighted replacement of one intersection branch with exact-tuple alternatives.
+///
+/// Materialization removes `handled_protocols` and the tuple positives represented by
+/// `positive_indices`, then inserts one tuple positive for each element vector.
 struct IndexedProtocolExpansion<'db> {
     handled_protocols: Vec<Type<'db>>,
     positive_indices: Vec<usize>,
@@ -99,8 +113,14 @@ fn refine_tuple_with_indexed_protocol<'db>(
 
 /// Internalize a finite indexed protocol's element constraints into an exact tuple type.
 ///
-/// For example, intersecting `tuple[int | str, int | str]` with the protocol synthesized for
-/// `[_, str()]` produces `tuple[int | str, str]`.
+/// For example:
+///
+/// ```python
+/// def narrow(value: tuple[int | str, int | str]) -> None:
+///     match value:
+///         case [_, str()]:
+///             reveal_type(value)  # tuple[int | str, str]
+/// ```
 pub(super) fn refine_tuple_protocol_intersection<'db>(
     db: &'db dyn Db,
     left: Type<'db>,
@@ -233,6 +253,10 @@ impl<'db> IntersectionBuilder<'db> {
         self
     }
 
+    /// Collect the static finite indexed protocols used as negatives in any branch.
+    ///
+    /// Constraints are deduplicated and sorted by their displayed element types so fixed-point
+    /// propagation and bounded expansion do not depend on insertion order.
     fn indexed_protocol_constraints(&self) -> Vec<IndexedProtocolConstraint<'db>> {
         let mut seen_protocols = FxHashSet::default();
         let mut constraints = Vec::new();
@@ -316,14 +340,16 @@ impl<'db> InnerIntersectionBuilder<'db> {
         }))
     }
 
+    /// Propagate unambiguous indexed-protocol complements to a fixed point within one branch.
+    ///
+    /// A complement with one unresolved tuple position refines that element directly. Redundant
+    /// complements are removed, an eliminated branch returns `None`, and complements requiring a
+    /// union remain for the bounded expansion phase.
     fn simplify_indexed_protocol_negatives(
         mut self,
         db: &'db dyn Db,
         protocols: &[IndexedProtocolConstraint<'db>],
     ) -> Option<Self> {
-        // A negative exact-sequence protocol is a clause over tuple positions. Propagate clauses
-        // with one unresolved position until reaching a fixed point; clauses with multiple
-        // unresolved positions remain symbolic instead of being expanded into a union.
         loop {
             let mut changed = false;
 
@@ -453,6 +479,10 @@ impl<'db> InnerIntersectionBuilder<'db> {
         }))
     }
 
+    /// Apply a preflighted expansion without repeating complement analysis.
+    ///
+    /// Each generated branch retains unrelated positive and negative constraints. Alternatives
+    /// that become uninhabited after reinsertion are discarded.
     fn materialize_indexed_protocol_expansion(
         self,
         db: &'db dyn Db,
